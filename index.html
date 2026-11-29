@@ -597,7 +597,7 @@ function encerrarLocal(msg){
   clearInterval(pollTimer);
   sessionStorage.removeItem('farol-frotas-sess');
   token=null; currentUser=null;
-  machines=BASE_MACHINES.map(m=>({...m})); history=[]; users=[]; accessLog=[]; lastVersion=null;
+  machines=BASE_MACHINES.map(m=>({...m})); history=[]; users=[]; accessLog=[]; lastVersion=null; lastLogVersion=null;
   resetToFarol();
   closeModal(); closePwd();
   document.getElementById('app').classList.add('hidden');
@@ -658,6 +658,7 @@ async function initApp(){
 }
 
 let lastVersion = null;
+let lastLogVersion = null;
 let isChecking  = false;
 
 async function checkVersion(){
@@ -666,6 +667,10 @@ async function checkVersion(){
   try{
     const d = await api('version');
     const v = String(d.version ?? '');
+    const lv = String(d.logVersion ?? '');
+    const logMudou = (lastLogVersion!==null && lv!==lastLogVersion && currentUser?.role==='admin');
+    lastLogVersion = lv;
+    if(logMudou && !(v && v !== lastVersion)) await poll(true);
     if(v && v !== lastVersion){
       const primeira = (lastVersion === null);
       await poll(true);
