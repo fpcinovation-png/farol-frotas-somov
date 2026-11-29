@@ -468,19 +468,11 @@ Object.entries(CATEGORIAS).forEach(([cat, frotas]) => {
   });
 });
 
-const DEFAULT_USERS = [
-  {username:'Fabricio', password:btoa('admin123'), role:'admin', createdAt:'Sistema'},
-  {username:'Jean Serpa', password:btoa('operador123'), role:'operador', createdAt:'Sistema'},
-  {username:'João Cristovão', password:btoa('operador123'), role:'operador', createdAt:'Sistema'},
-  {username:'Vinícius Lucena', password:btoa('operador123'), role:'operador', createdAt:'Sistema'},
-  {username:'Kassio Lira', password:btoa('operador123'), role:'operador', createdAt:'Sistema'},
-  {username:'Edigleide Souza', password:btoa('operador123'), role:'operador', createdAt:'Sistema'},
-];
-
 // ── STATE ─────────────────────────────────────────────────────────────────────
 let machines = BASE_MACHINES.map(m=>({...m}));
 let history  = [];
-let users    = [...DEFAULT_USERS];
+let users    = [];
+let token    = null;
 let curTab   = 'farol', curFil = 'all', curCat = '';
 let modalId  = null, modalStatus = 'ok';
 let currentUser = null;
@@ -497,19 +489,8 @@ const CLS  = {ok:'ok', warn:'wn', nok:'nk'};
 const ts   = () => new Date().toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
 const tsDate = () => new Date().toLocaleDateString('pt-BR');
 
-// ── SHA256 para senhas ─────────────────────────────────────────────
-async function sha256(str){
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
-}
-// Verifica se hash é SHA256 (64 chars hex) ou legado btoa
-async function verificarSenha(plain, stored){
-  if(stored.length === 64 && /^[0-9a-f]+$/.test(stored)){
-    return (await sha256(plain)) === stored;
-  }
-  return btoa(plain) === stored; // fallback legado
-}
-async function hashSenha(plain){ return await sha256(plain); }
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
 function fmtDisplay(str){
   if(!str) return '';
   // Já está no formato brasileiro dd/mm/yyyy — retorna direto
@@ -528,19 +509,19 @@ function fmtDisplay(str){
 }
 
 // ── BACKEND ───────────────────────────────────────────────────────────────────
-async function readBin(){
-  const r = await fetch(BACKEND);
-  if(!r.ok) throw new Error('Erro ao ler: '+r.status);
+async function api(action, payload){
+  const r = await fetch(BACKEND,{method:'POST',headers:{'Content-Type':'text/plain'},
+    body:JSON.stringify(Object.assign({action, token}, payload||{}))});
+  if(!r.ok) throw new Error('Erro de conexão ('+r.status+')');
   const d = await r.json();
-  if(d.error) throw new Error(d.error);
+  if(d.error){
+    if(d.error==='SESSAO_EXPIRADA'){ sessaoExpirada(); throw new Error('Sessão expirada'); }
+    throw new Error(d.error);
+  }
   return d;
 }
-async function writeBin(data){
-  const r = await fetch(BACKEND,{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(data)});
-  if(!r.ok) throw new Error('Erro ao salvar: '+r.status);
-}
 
-// ── AUTH ──────────────────────────────────────────────────────────────────────
+// ── AUTH (login validado no servidor) ─────────────────────────────────────────
 async function doLogin(){
   const u = document.getElementById('login-user').value.trim();
   const p = document.getElementById('login-pass').value;
@@ -549,46 +530,30 @@ async function doLogin(){
   if(!u||!p){err.textContent='Preencha usuário e senha.';err.style.display='block';return;}
   btn.disabled=true; btn.textContent='Verificando...'; err.style.display='none';
   try{
-    const data = await readBin();
-    if(data.users&&data.users.length){
-      users = data.users;
-      if(data.accessLog) accessLog = data.accessLog;
-      localStorage.setItem('farol-frotas-users', JSON.stringify(users));
-    }
-  }catch(_){}
-  btn.disabled=false; btn.textContent='Entrar';
-  // Verifica senha com SHA256 (ou legado btoa)
-  let found = null;
-  for(const x of users){
-    if(x.username.toLowerCase()===u.toLowerCase()){
-      if(await verificarSenha(p, x.password)){ found=x; break; }
-    }
+    const d = await api('login',{username:u, password:p});
+    token = d.token;
+    currentUser = {username:d.username, role:d.role};
+    sessionStorage.setItem('farol-frotas-sess', JSON.stringify({token, username:d.username, role:d.role}));
+    startApp();
+  }catch(e){
+    err.textContent = e.message || 'Falha no login.'; err.style.display='block';
+  }finally{
+    btn.disabled=false; btn.textContent='Entrar';
   }
-  if(!found){
-    // Registra tentativa falha
-    registrarAcesso(u, 'falha');
-    err.textContent='Usuário ou senha incorretos.'; err.style.display='block'; return;
-  }
-  currentUser = found;
-  sessionStorage.setItem('farol-frotas-user', JSON.stringify({username:found.username,role:found.role}));
-  registrarAcesso(found.username, 'login');
-  startApp();
 }
 
-function registrarAcesso(username, tipo){
-  accessLog.unshift({username, tipo, at: ts()});
-  if(accessLog.length > 200) accessLog = accessLog.slice(0, 200);
-  // Salva log no banco de forma assíncrona sem bloquear
-  writeBin({machines, history, users, accessLog}).catch(()=>{});
+function sessaoExpirada(){
+  if(!currentUser && !token) return;
+  encerrarLocal('Sessão expirada. Entre novamente.');
 }
 
 // ── TIMEOUT DE SESSÃO ─────────────────────────────────────────────
 function resetTimeout(){
   clearTimeout(timeoutTimer);
   timeoutTimer = setTimeout(()=>{
-    registrarAcesso(currentUser?.username||'?', 'timeout');
     showToast('⏱ Sessão encerrada por inatividade','twn');
-    setTimeout(logout, 2000);
+    api('timeout').catch(()=>{});
+    setTimeout(()=>encerrarLocal('Sessão encerrada por inatividade.'), 1500);
   }, TIMEOUT_MS);
 }
 function initTimeout(){
@@ -624,19 +589,23 @@ function startApp(){
 }
 
 function logout(){
-  if(currentUser) registrarAcesso(currentUser.username, 'logout');
+  if(token) api('logout').catch(()=>{});
+  encerrarLocal('');
+}
+function encerrarLocal(msg){
   clearTimeoutSession();
-  sessionStorage.removeItem('farol-frotas-user');
-  currentUser=null; clearInterval(pollTimer);
+  clearInterval(pollTimer);
+  sessionStorage.removeItem('farol-frotas-sess');
+  token=null; currentUser=null;
+  machines=BASE_MACHINES.map(m=>({...m})); history=[]; users=[]; accessLog=[]; lastVersion=null;
   resetToFarol();
+  closeModal(); closePwd();
   document.getElementById('app').classList.add('hidden');
   document.getElementById('login-screen').classList.remove('hidden');
   document.getElementById('login-pass').value='';
-  document.getElementById('login-error').style.display='none';
-  document.getElementById('tab-admin').classList.add('hidden');
-  document.getElementById('tab-tabela').classList.add('hidden');
-  document.getElementById('tab-historico').classList.add('hidden');
-  document.getElementById('tab-relatorio').classList.add('hidden');
+  const err=document.getElementById('login-error');
+  if(msg){err.textContent=msg;err.style.display='block';} else err.style.display='none';
+  ['tab-admin','tab-tabela','tab-historico','tab-relatorio','btn-clear-hist'].forEach(id=>document.getElementById(id)?.classList.add('hidden'));
 }
 
 function resetToFarol(){
@@ -650,45 +619,41 @@ function resetToFarol(){
 }
 
 // ── INIT ──────────────────────────────────────────────────────────────────────
+function aplicarDados(data){
+  const porFrota = {};
+  (data.machines||[]).forEach(m=>{ porFrota[String(m.frota)] = m; });
+  const lista = BASE_MACHINES.map(b=>{
+    const s = porFrota[b.frota];
+    return s ? {...b, ...s} : {...b};
+  });
+  (data.machines||[]).forEach(m=>{ if(!BASE_MACHINES.find(b=>b.frota===String(m.frota))) lista.push({...m}); });
+  machines = lista.map(m=>({
+    ...m,
+    updatedAt:         fmtDisplay(m.updatedAt),
+    dataOcorrenciaFmt: fmtDisplay(m.dataOcorrenciaFmt),
+  }));
+  history = (data.history||[]).map(h=>({...h, at: fmtDisplay(h.at), dataOcorrencia: fmtDisplay(h.dataOcorrencia)}));
+  users = data.users||[];
+  accessLog = data.accessLog||[];
+  if(data.version) lastVersion = String(data.version);
+}
+
 async function initApp(){
   setSyncState('busy','Carregando...');
   try{
-    const data = await readBin();
-    if(data.machines&&data.machines.length){
-      machines=data.machines.map(m=>({
-        ...m,
-        updatedAt:         fmtDisplay(m.updatedAt),
-        dataOcorrenciaFmt: fmtDisplay(m.dataOcorrenciaFmt),
-      }));
-    }
-    if(data.history) history=data.history.map(h=>({
-      ...h,
-      at: fmtDisplay(h.at),
-    }));
-    if(data.version) lastVersion = String(data.version);
-    if(data.accessLog) accessLog = data.accessLog;
-    if(data.users&&data.users.length){
-      users=data.users;
-      DEFAULT_USERS.forEach(du=>{if(!users.find(u=>u.username===du.username))users.push(du);});
-    }
-    // If bin was empty, initialize and save to cloud
-    const needsSave=!data.machines||!data.machines.length||!data.users||!data.users.length;
-    if(needsSave){
-      if(!data.machines||!data.machines.length) machines=BASE_MACHINES.map(m=>({...m}));
-      if(!data.users||!data.users.length) users=[...DEFAULT_USERS];
-      await writeBin({machines,history,users});
-    }
+    const data = await api('dados');
+    aplicarDados(data);
     document.getElementById('loading-overlay').classList.add('hidden');
     document.getElementById('main-content').classList.remove('hidden');
     renderAll();
     setSyncState('ok','AO VIVO');
     document.getElementById('sync-time').textContent=ts();
-    // Verifica versão a cada 2s — só baixa dados se houver mudança
-    await checkVersion(); // pega versão inicial
+    clearInterval(pollTimer);
     pollTimer=setInterval(checkVersion,1000);
   }catch(e){
+    if(!token) return;
     setSyncState('err','Erro');
-    document.getElementById('loading-overlay').innerHTML=`<div style="font-size:28px;margin-bottom:12px">⚠️</div><div style="font-weight:600;margin-bottom:8px">Erro ao conectar</div><div style="font-size:12px;color:var(--mu);margin-bottom:14px">${e.message}</div><button onclick="location.reload()" class="bs">Tentar novamente</button>`;
+    document.getElementById('loading-overlay').innerHTML='<div style="font-size:28px;margin-bottom:12px">⚠️</div><div style="font-weight:600;margin-bottom:8px">Erro ao conectar</div><div style="font-size:12px;color:var(--mu);margin-bottom:14px">'+esc(e.message)+'</div><button onclick="location.reload()" class="bs">Tentar novamente</button>';
   }
 }
 
@@ -696,65 +661,55 @@ let lastVersion = null;
 let isChecking  = false;
 
 async function checkVersion(){
-  if(isSaving || isChecking) return; // evita requisições simultâneas
+  if(isSaving || isChecking || !token) return;
   isChecking = true;
   try{
-    const r = await fetch(BACKEND, {
-      method:'POST',
-      headers:{'Content-Type':'text/plain'},
-      body: JSON.stringify({action:'version'})
-    });
-    const d = await r.json();
+    const d = await api('version');
     const v = String(d.version ?? '');
     if(v && v !== lastVersion){
-      if(lastVersion !== null){
-        await poll(true);
-        showToast('🔄 Dados atualizados!','tok');
-      }
+      const primeira = (lastVersion === null);
+      await poll(true);
+      if(!primeira) showToast('🔄 Dados atualizados!','tok');
       lastVersion = v;
     }
     setSyncState('ok','AO VIVO');
-  }catch(_){setSyncState('err','Sem conexão');}
+  }catch(_){ if(token) setSyncState('err','Sem conexão'); }
   finally{ isChecking = false; }
 }
 
 async function poll(silent=false){
-  if(isSaving) return;
+  if(isSaving || !token) return;
   try{
-    const data=await readBin();
-    if(data.machines){
-      machines=data.machines.map(m=>({
-        ...m,
-        updatedAt:         fmtDisplay(m.updatedAt),
-        dataOcorrenciaFmt: fmtDisplay(m.dataOcorrenciaFmt),
-      }));
-      if(data.history) history=data.history.map(h=>({...h, at: fmtDisplay(h.at)}));
-      if(data.users&&data.users.length) users=data.users;
-    }
+    const data = await api('dados');
+    aplicarDados(data);
     renderAll();
     setSyncState('ok','AO VIVO');
     document.getElementById('sync-time').textContent=ts();
-  }catch(_){setSyncState('err','Sem conexão');}
+  }catch(_){ if(token) setSyncState('err','Sem conexão'); }
 }
 
 async function manualRefresh(){
   const btn = document.getElementById('btn-refresh');
-  btn.textContent='⏳';
-  btn.disabled=true;
+  btn.textContent='⏳'; btn.disabled=true;
   await poll();
-  btn.textContent='🔄';
-  btn.disabled=false;
+  btn.textContent='🔄'; btn.disabled=false;
   showToast('✅ Dados atualizados!','tok');
 }
 
-async function persistAll(){
+// Executa uma gravação no servidor e recarrega os dados.
+async function salvar(action, payload, okMsg, cls){
   isSaving=true; setSyncState('busy','Salvando...');
   try{
-    await writeBin({machines,history,users,accessLog});
-    setSyncState('ok','AO VIVO');
-    document.getElementById('sync-time').textContent=ts();
-  }catch(e){setSyncState('err','Erro ao salvar');showToast('⚠️ Erro ao salvar','tpu');}
-  finally{isSaving=false;}
+    await api(action, payload);
+    isSaving=false;
+    await poll();
+    if(okMsg) showToast(okMsg, cls||'tok');
+    return true;
+  }catch(e){
+    isSaving=false;
+    if(token){ showToast('⚠️ '+e.message,'tnk'); setSyncState('err','Erro ao salvar'); await poll(); }
+    return false;
+  }finally{ isSaving=false; }
 }
 
 function setSyncState(s,l){
@@ -768,12 +723,15 @@ function populateFilters(){
   const cats = Object.keys(CATEGORIAS);
   // Table cat filter
   const tcat = document.getElementById('t-cat');
+  while(tcat.options.length>1) tcat.remove(1);
   cats.forEach(c=>{ const o=document.createElement('option'); o.value=c; o.textContent=c; tcat.appendChild(o); });
   // Relatorio frota select
   const rf = document.getElementById('rel-frota');
+  while(rf.options.length>1) rf.remove(1);
   BASE_MACHINES.forEach(m=>{ const o=document.createElement('option'); o.value=m.frota; o.textContent=`Frota ${m.frota} — ${m.modelo}`; rf.appendChild(o); });
   // Relatorio cat select
   const rc = document.getElementById('rel-cat');
+  while(rc.options.length>1) rc.remove(1);
   cats.forEach(c=>{ const o=document.createElement('option'); o.value=c; o.textContent=c; rc.appendChild(o); });
   // Set default dates (last 30 days)
   const today = new Date();
@@ -823,7 +781,7 @@ function renderAccessLog(){
         const ico = ICO_LOG[l.tipo]||'•';
         const lbl = l.tipo==='login'?'Entrou':l.tipo==='logout'?'Saiu':l.tipo==='timeout'?'Timeout (inatividade)':l.tipo==='falha'?'Tentativa falha':l.tipo;
         return '<tr style="background:'+bg+'">'
-          +'<td style="padding:7px 8px;font-weight:600;color:var(--ink)">'+l.username+'</td>'
+          +'<td style="padding:7px 8px;font-weight:600;color:var(--ink)">'+esc(l.username)+'</td>'
           +'<td style="padding:7px 8px"><span style="color:'+clr+';font-weight:700">'+ico+' '+lbl+'</span></td>'
           +'<td style="padding:7px 8px;color:var(--mu)">'+l.at+'</td>'
           +'</tr>';
@@ -865,8 +823,8 @@ function renderFarol(){
             </div>
             <div class="mbody">
               <div class="obs-lbl">Observação</div>
-              <div class="obs-txt">${m.obs||'<i>Sem observação</i>'}</div>
-              ${m.resp?`<div class="mc-meta">👤 ${m.resp}</div>`:''}
+              <div class="obs-txt">${m.obs?esc(m.obs):'<i>Sem observação</i>'}</div>
+              ${m.resp?`<div class="mc-meta">👤 ${esc(m.resp)}</div>`:''}
               ${m.dataOcorrenciaFmt?`<div class="mc-meta">📅 ${fmtDisplay(m.dataOcorrenciaFmt)}</div>`:''}
               ${m.updatedAt?`<div class="mc-meta">🕐 ${fmtDisplay(m.updatedAt)}</div>`:''}
               <div class="ehint">Editar →</div>
@@ -906,9 +864,9 @@ function renderTable(){
       <td style="font-size:12px">${m.modelo}</td>
       <td style="font-size:11px;color:var(--mu)">${m.categoria}</td>
       <td><span class="pl ${c}"><span class="pdot ${c}"></span>${LBL[m.status]}</span></td>
-      <td style="color:var(--mu);font-size:11px;max-width:180px">${m.obs||'—'}</td>
-      <td style="color:var(--mu);font-size:11px">${m.turno||'—'}</td>
-      <td style="color:var(--mu);font-size:11px">${m.resp||'—'}</td>
+      <td style="color:var(--mu);font-size:11px;max-width:180px">${esc(m.obs)||'—'}</td>
+      <td style="color:var(--mu);font-size:11px">${esc(m.turno)||'—'}</td>
+      <td style="color:var(--mu);font-size:11px">${esc(m.resp)||'—'}</td>
       <td style="color:var(--mu);font-size:11px;white-space:nowrap">${fmtDisplay(m.dataOcorrenciaFmt)||'—'}</td>
       <td style="color:var(--mu);font-size:11px;white-space:nowrap">${fmtDisplay(m.updatedAt)||'—'}</td>
       <td><button class="edb" onclick="openModal('${m.frota}')">Editar</button></td>
@@ -936,10 +894,10 @@ function renderHistory(){
           <span style="font-size:11px;color:var(--mu);margin-left:auto;white-space:nowrap">${h.at}</span>
           <button onclick="delHistory(${h._idx})" title="Excluir registro" style="border:none;background:transparent;color:#94a3b8;cursor:pointer;font-size:14px;padding:2px 4px;border-radius:4px;line-height:1;margin-left:4px" onmouseover="this.style.color='var(--nk)';this.style.background='var(--nkb)'" onmouseout="this.style.color='#94a3b8';this.style.background='transparent'">🗑</button>
         </div>
-        ${h.obs?`<div style="font-size:11px;color:var(--mu);margin-top:2px">📝 ${h.obs}</div>`:''}
+        ${h.obs?`<div style="font-size:11px;color:var(--mu);margin-top:2px">📝 ${esc(h.obs)}</div>`:''}
         ${h.dataOcorrencia?`<div style="font-size:11px;color:var(--mu)">📅 ${fmtDisplay(h.dataOcorrencia)}</div>`:''}
-        ${h.resp?`<div style="font-size:11px;color:var(--mu)">👤 ${h.resp}</div>`:''}
-        ${h.user?`<div style="font-size:11px;color:var(--a2)">🔐 ${h.user}</div>`:''}
+        ${h.resp?`<div style="font-size:11px;color:var(--mu)">👤 ${esc(h.resp)}</div>`:''}
+        ${h.user?`<div style="font-size:11px;color:var(--a2)">🔐 ${esc(h.user)}</div>`:''}
       </div>
     </div>`;
   }).join('');
@@ -947,19 +905,13 @@ function renderHistory(){
 
 async function clearHistory(){
   if(!confirm('Excluir TODO o histórico? Esta ação não pode ser desfeita!')) return;
-  history=[];
-  renderHistory();
-  showToast('🗑 Histórico limpo','tpu');
-  await persistAll();
+  await salvar('limparHistorico',{},'🗑 Histórico limpo','tpu');
 }
 
 async function delHistory(idx){
+  const h = history[idx]; if(!h) return;
   if(!confirm('Excluir este registro do histórico?')) return;
-  history.splice(idx, 1);
-  renderHistory();
-  document.getElementById('h-count').textContent=history.length+' registro'+(history.length!==1?'s':'');
-  showToast('🗑 Registro excluído','tpu');
-  await persistAll();
+  await salvar('excluirHistorico',{indice:idx, frota:h.frota, at:h.at},'🗑 Registro excluído','tpu');
 }
 
 // ── RELATÓRIO ─────────────────────────────────────────────────────────────────
@@ -1099,7 +1051,7 @@ function gerarRelatorio(){
         <td><span style="background:var(--nkb);color:var(--nk);font-weight:800;padding:2px 9px;border-radius:99px;font-size:12px">${r.diasIndisp.size} dia${r.diasIndisp.size!==1?'s':''}</span></td>
         <td style="font-size:11px;color:var(--mu);white-space:nowrap">${datas}</td>
         <td style="font-size:12px;font-weight:700;color:var(--wn)">${r.eventos.length}</td>
-        <td style="font-size:11px;color:var(--mu);max-width:180px">${lastObs}</td>
+        <td style="font-size:11px;color:var(--mu);max-width:180px">${esc(lastObs)}</td>
       </tr>`;
     });
 
@@ -1384,21 +1336,18 @@ async function saveModal(){
   if(!modalId||isSaving) return;
   const m=machines.find(x=>x.frota===modalId);
   if(!m){showToast('⚠️ Frota não encontrada','tnk');return;}
-  const t=ts();
-  const newObs=document.getElementById('m-obs').value.trim();
-  const newTurno=document.getElementById('m-turno').value.trim();
-  const newResp=document.getElementById('m-resp').value.trim();
-  const newData=document.getElementById('m-data').value;
-  const newHora=document.getElementById('m-hora').value;
-  // Formata data para exibição: dd/mm/yyyy hh:mm
-  const dataFmt = newData ? newData.split('-').reverse().join('/') + (newHora ? ' ' + newHora : '') : '';
-  history.push({frota:m.frota,modelo:m.modelo,categoria:m.categoria,prevStatus:m.status,newStatus:modalStatus,obs:newObs,resp:newResp,user:currentUser?.username,at:t,dataOcorrencia:dataFmt});
-  const idx=machines.findIndex(x=>x.frota===modalId);
-  machines[idx]={...m,status:modalStatus,obs:newObs,turno:newTurno||m.turno,resp:newResp,updatedAt:t,dataOcorrencia:newData,horaOcorrencia:newHora,dataOcorrenciaFmt:dataFmt};
-  closeModal(); renderAll();
-  const c=CLS[modalStatus];
-  showToast(`${ICO[modalStatus]} Frota ${m.frota} → ${LBL[modalStatus]}`,c==='ok'?'tok':c==='wn'?'twn':'tnk');
-  await persistAll();
+  const st = modalStatus;
+  const payload = {
+    frota: m.frota, status: st,
+    obs: document.getElementById('m-obs').value.trim(),
+    turno: document.getElementById('m-turno').value.trim(),
+    resp: document.getElementById('m-resp').value.trim(),
+    dataOcorrencia: document.getElementById('m-data').value,
+    horaOcorrencia: document.getElementById('m-hora').value,
+  };
+  closeModal();
+  const c=CLS[st];
+  await salvar('salvarFrota', payload, `${ICO[st]} Frota ${m.frota} → ${LBL[st]}`, c==='ok'?'tok':c==='wn'?'twn':'tnk');
 }
 
 // ── ADMIN USERS ───────────────────────────────────────────────────────────────
@@ -1406,7 +1355,7 @@ function renderAdminUsers(){
   const el=document.getElementById('users-table'); if(!el) return;
   el.innerHTML=`<table><thead><tr><th>Usuário</th><th>Perfil</th><th>Criado por</th><th></th></tr></thead><tbody>
   ${users.map((u,i)=>`<tr>
-    <td style="font-weight:600">${u.username}</td>
+    <td style="font-weight:600">${esc(u.username)}</td>
     <td><span class="role-badge ${u.role==='admin'?'role-admin':'role-op'}">${u.role==='admin'?'👑 Admin':'👤 Operador'}</span></td>
     <td style="color:var(--mu);font-size:11px">${u.createdAt||'—'}</td>
     <td>${u.username==='Fabricio'?'<span style="font-size:11px;color:var(--mu)">protegido</span>':`<button class="del-btn" onclick="delUser(${i})">Remover</button>`}</td>
@@ -1419,17 +1368,13 @@ async function addUser(){
   if(!un||!pw){showToast('Preencha usuário e senha','tpu');return;}
   if(pw.length<6){showToast('Senha mínima: 6 caracteres','tpu');return;}
   if(users.find(u=>u.username.toLowerCase()===un.toLowerCase())){showToast('Usuário já existe','tpu');return;}
-  const pwHash = await hashSenha(pw);
-  users.push({username:un,password:pwHash,role,createdAt:currentUser.username});
-  document.getElementById('new-username').value=''; document.getElementById('new-password').value='';
-  await persistAll();
-  renderAdminUsers(); showToast(`✅ Usuário ${un} criado!`,'tok');
-  await persistAll();
+  const ok = await salvar('addUser',{username:un,password:pw,role},'✅ Usuário '+un+' criado!');
+  if(ok){ document.getElementById('new-username').value=''; document.getElementById('new-password').value=''; }
 }
 async function delUser(i){
-  if(!confirm(`Remover "${users[i].username}"?`)) return;
-  users.splice(i,1); renderAdminUsers(); showToast('Usuário removido','tpu');
-  await persistAll();
+  const u = users[i]; if(!u) return;
+  if(!confirm('Remover "'+u.username+'"?')) return;
+  await salvar('delUser',{username:u.username},'Usuário removido','tpu');
 }
 
 // ── CHANGE PWD ────────────────────────────────────────────────────────────────
@@ -1446,16 +1391,13 @@ async function saveNewPwd(){
   const nw=document.getElementById('pwd-new').value;
   const cf=document.getElementById('pwd-confirm').value;
   const errEl=document.getElementById('pwd-error');
-  const me=users.find(u=>u.username===currentUser.username);
-  if(!me){errEl.textContent='Usuário não encontrado.';return;}
-  // Verifica senha atual (SHA256 ou legado)
-  if(!(await verificarSenha(cur, me.password))){errEl.textContent='Senha atual incorreta.';return;}
   if(nw.length<6){errEl.textContent='Nova senha deve ter pelo menos 6 caracteres.';return;}
   if(nw!==cf){errEl.textContent='As senhas não coincidem.';return;}
-  me.password = await hashSenha(nw);
-  closePwd();
-  showToast('✅ Senha alterada com sucesso!','tok');
-  await persistAll();
+  try{
+    await api('alterarSenha',{atual:cur, nova:nw});
+    closePwd();
+    showToast('✅ Senha alterada com sucesso!','tok');
+  }catch(e){ errEl.textContent=e.message; }
 }
 
 // ── RESET CONFIG ──────────────────────────────────────────────────────────────
@@ -1477,30 +1419,18 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-// ── BOOT ──────────────────────────────────────────────────────────────────────
+// ── BOOT (retoma a sessão se o token ainda for válido) ───────────────────────
 (function boot(){
-  const cachedUsers=localStorage.getItem('farol-frotas-users');
-  if(cachedUsers){try{users=JSON.parse(cachedUsers);}catch(_){}}
-  const sess=sessionStorage.getItem('farol-frotas-user');
-  if(sess){
-    try{
-      const u=JSON.parse(sess);
-      currentUser=u;
-      document.getElementById('login-screen').classList.add('hidden');
-      document.getElementById('app').classList.remove('hidden');
-      if(u.role==='admin'){
-        document.getElementById('tab-admin').classList.remove('hidden');
-        document.getElementById('tab-tabela').classList.remove('hidden');
-        document.getElementById('tab-historico').classList.remove('hidden');
-        document.getElementById('tab-relatorio').classList.remove('hidden');
-      }
-      document.getElementById('user-avatar').textContent=u.username[0].toUpperCase();
-      document.getElementById('user-name-bar').textContent=u.username;
-      document.getElementById('user-role-bar').textContent=u.role==='admin'?'· Admin':'';
-      resetToFarol(); populateFilters(); initApp(); return;
-    }catch(_){sessionStorage.removeItem('farol-frotas-user');}
-  }
+  const sess=sessionStorage.getItem('farol-frotas-sess');
+  if(!sess) return;
+  try{
+    const u=JSON.parse(sess);
+    if(!u.token) throw 0;
+    token=u.token; currentUser={username:u.username, role:u.role};
+    startApp();
+  }catch(_){ sessionStorage.removeItem('farol-frotas-sess'); token=null; currentUser=null; }
 })();
+
 </script>
 </body>
 </html>
