@@ -199,6 +199,7 @@ tbody tr:hover td{background:#fafbfd}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.tok{background:var(--ok)}.toast.twn{background:var(--wn)}.toast.tnk{background:var(--nk)}.toast.tpu{background:#7c3aed}
 .hidden{display:none}
+body.tv .mc{cursor:default}
 </style>
 </head>
 <body>
@@ -247,7 +248,8 @@ tbody tr:hover td{background:#fafbfd}
     </div>
     <div style="font-size:10.5px;color:rgba(255,255,255,.65)">Atualizado: <b id="sync-time" style="color:#fff">—</b></div>
     <button class="bar-btn" id="btn-refresh" onclick="manualRefresh()" title="Atualizar dados agora">🔄</button>
-    <button class="bar-btn" onclick="openChangePwd()">🔑</button>
+    <button class="bar-btn" onclick="toggleFS()" title="Tela cheia (TV)">⛶</button>
+    <button class="bar-btn" id="btn-pwd" onclick="openChangePwd()">🔑</button>
     <button class="bar-btn" onclick="logout()">Sair</button>
   </div>
 
@@ -359,7 +361,7 @@ tbody tr:hover td{background:#fafbfd}
             <div class="form-group"><div class="form-label">Usuário</div><input class="form-input" id="new-username" placeholder="Nome do usuário"></div>
             <div class="form-group"><div class="form-label">Senha</div><input class="form-input" id="new-password" type="password" placeholder="mín. 6 caracteres"></div>
             <div class="form-group" style="max-width:140px"><div class="form-label">Perfil</div>
-              <select class="form-select" id="new-role"><option value="operador">Operador</option><option value="admin">Admin</option></select>
+              <select class="form-select" id="new-role"><option value="operador">Operador</option><option value="visualizador">Visualizador (TV, somente leitura)</option><option value="admin">Admin</option></select>
             </div>
             <button class="add-btn" onclick="addUser()">+ Adicionar</button>
           </div>
@@ -489,6 +491,12 @@ const CLS  = {ok:'ok', warn:'wn', nok:'nk'};
 const ts   = () => new Date().toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
 const tsDate = () => new Date().toLocaleDateString('pt-BR');
 
+const podeEditar = () => !!currentUser && currentUser.role!=='visualizador';
+let keepAliveTimer = null;
+function toggleFS(){
+  if(document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.().catch(()=>{});
+}
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 function fmtDisplay(str){
@@ -581,11 +589,20 @@ function startApp(){
   }
   document.getElementById('user-avatar').textContent = currentUser.username[0].toUpperCase();
   document.getElementById('user-name-bar').textContent = currentUser.username;
-  document.getElementById('user-role-bar').textContent = currentUser.role==='admin'?'· Admin':'';
+  document.getElementById('user-role-bar').textContent = currentUser.role==='admin'?'· Admin':currentUser.role==='visualizador'?'· TV':'';
+  document.body.classList.toggle('tv', currentUser.role==='visualizador');
   resetToFarol();
   populateFilters();
   initApp();
-  initTimeout();
+  if(currentUser.role==='visualizador'){
+    // TV: sem encerramento por inatividade; mantém a sessão viva e sem botão de senha
+    document.getElementById('btn-pwd').classList.add('hidden');
+    clearInterval(keepAliveTimer);
+    keepAliveTimer = setInterval(()=>{ api('ping').catch(()=>{}); }, 5*60*1000);
+  } else {
+    document.getElementById('btn-pwd').classList.remove('hidden');
+    initTimeout();
+  }
 }
 
 function logout(){
@@ -594,6 +611,8 @@ function logout(){
 }
 function encerrarLocal(msg){
   clearTimeoutSession();
+  clearInterval(keepAliveTimer);
+  document.body.classList.remove('tv');
   clearInterval(pollTimer);
   sessionStorage.removeItem('farol-frotas-sess');
   token=null; currentUser=null;
@@ -832,7 +851,7 @@ function renderFarol(){
               ${m.resp?`<div class="mc-meta">👤 ${esc(m.resp)}</div>`:''}
               ${m.dataOcorrenciaFmt?`<div class="mc-meta">📅 ${fmtDisplay(m.dataOcorrenciaFmt)}</div>`:''}
               ${m.updatedAt?`<div class="mc-meta">🕐 ${fmtDisplay(m.updatedAt)}</div>`:''}
-              <div class="ehint">Editar →</div>
+              ${podeEditar()?'<div class="ehint">Editar →</div>':''}
             </div>
           </div>`;
         }).join('')}
@@ -1313,6 +1332,7 @@ function setTab(t,btn){
 
 // ── MODAL ─────────────────────────────────────────────────────────────────────
 function openModal(frota){
+  if(!podeEditar()) return;
   const m=machines.find(x=>x.frota===frota);
   if(!m) return;
   modalId=frota; modalStatus=m.status;
@@ -1361,7 +1381,7 @@ function renderAdminUsers(){
   el.innerHTML=`<table><thead><tr><th>Usuário</th><th>Perfil</th><th>Criado por</th><th></th></tr></thead><tbody>
   ${users.map((u,i)=>`<tr>
     <td style="font-weight:600">${esc(u.username)}</td>
-    <td><span class="role-badge ${u.role==='admin'?'role-admin':'role-op'}">${u.role==='admin'?'👑 Admin':'👤 Operador'}</span></td>
+    <td><span class="role-badge ${u.role==='admin'?'role-admin':'role-op'}">${u.role==='admin'?'👑 Admin':u.role==='visualizador'?'📺 Visualizador':'👤 Operador'}</span></td>
     <td style="color:var(--mu);font-size:11px">${u.createdAt||'—'}</td>
     <td>${u.username==='Fabricio'?'<span style="font-size:11px;color:var(--mu)">protegido</span>':`<button class="del-btn" onclick="delUser(${i})">Remover</button>`}</td>
   </tr>`).join('')}</tbody></table>`;
